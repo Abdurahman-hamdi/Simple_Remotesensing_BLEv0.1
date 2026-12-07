@@ -1,6 +1,6 @@
 /**
  * @file blesh.c
- * @brief ESP32 BLE Remotesensig Controller using ESP-IDF Bluedroid Stack.
+ * @brief Secure ESP32 BLE Remotesensig  Controller using ESP-IDF Bluedroid Stack.
  *
  * @overview
  * Operates as a hybrid BLE Beacon + GATT Server:
@@ -20,8 +20,6 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "driver/gpio.h"
-
-
 /* ESP-IDF Bluedroid Bluetooth Stack Headers */
 #include "esp_bt.h"
 #include "esp_gap_ble_api.h"
@@ -29,7 +27,6 @@
 #include "esp_bt_defs.h"
 #include "esp_bt_main.h"
 #include "esp_gatt_common_api.h"
-
 /* Logging & Hardware Configuration */
 #define TAG "BLUEDROID_SMARTHOME"
 #define LIGHT_GPIO GPIO_NUM_2
@@ -39,8 +36,10 @@
 #define DEVICE_NAME             "ESP32_Remotesensing"
 
 /* Custom 16-bit UUIDs for Lighting Control Service & Characteristic */
-#define SVC_LIGHT_UUID          0x00EE
-#define CHR_LIGHT_UUID          0xEE01
+#define GATT_SVC_LIGHT_UUID          0x00EE
+#define GATT_CHR_LIGHT_UUID          0xEE01
+#define GATT_DESCR_UUID_LIGHT        0x2902
+#define GATTS_NUM_HANDLE_TEST_A      4
 
 /* Runtime Device States & Attribute Handles */
 static uint8_t  fire_status = 0;                    // 0 = Normal/Safe, 1 = Fire/Gas Alert
@@ -58,14 +57,18 @@ static uint16_t light_chr_handle;                   // Handle assigned to Ligh
  */
 static uint8_t mfg_payload[4] = {0xFF, 0xFF, 0x00, 0x00};
 
+
 /**
  * Legacy BLE Advertising Payload Configuration (31-byte strict maximum):
  *  - Flags (3B) + Complete Name "ESP32_Remotesensing" (17B) + Mfg Data (6B) = 26 Bytes total
  */
 static esp_ble_adv_data_t adv_data = {
+    
     .set_scan_rsp = false,
-    .include_name = true,
+    .include_name = false,
     .include_txpower = false,
+    .min_interval = 0x0006, //slave connection min interval, Time = min_interval * 1.25 msec
+    .max_interval = 0x0010, //slave connection max interval, Time = max_interval * 1.25 msec
     .appearance = 0x00,
     .manufacturer_len = sizeof(mfg_payload),
     .p_manufacturer_data = mfg_payload,
@@ -86,11 +89,96 @@ static esp_ble_adv_params_t adv_params = {
     .adv_int_min        = 0x0320, // 800 * 0.625 ms = 500 ms
     .adv_int_max        = 0x0C80, // 3200 * 0.625 ms = 2,000 ms
     .adv_type           = ADV_TYPE_IND, // Allows unconnected scanning AND connecting to write commands
-    .own_addr_type      = BLE_ADDR_TYPE_PUBLIC,
+    .own_addr_type      = BLE_ADDR_TYPE_RPA_PUBLIC,//BLE_ADDR_TYPE_PUBLIC,
     .channel_map        = ADV_CHNL_ALL,
     .adv_filter_policy  = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
 };
 
+// scan response data
+static esp_ble_adv_data_t scan_rsp_data = {
+    .set_scan_rsp = true,
+    .include_name = true,
+    .include_txpower = true,
+    .appearance = 0x00,
+    .manufacturer_len = 0, //TEST_MANUFACTURER_DATA_LEN,
+    .p_manufacturer_data =  NULL, //&test_manufacturer[0],
+    .service_data_len = 0,
+    .p_service_data = NULL,
+    //.service_uuid_len = sizeof(adv_service_uuid128),
+    //.p_service_uuid = adv_service_uuid128,
+    .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
+};
+
+/**
+ * Sitting a modular configuation for profiles number, and their IDs 
+ * 
+ */
+#define PROFILE_NUM                     1
+#define PROFILE_A_APP_ID                0
+#define PROFILE_A_SVC_NUM               1
+#define PROFILE_A_LIGHT_SVC_NUM         0
+#define PROFILE_A_SERVICE_UUID_LIGHT    0x00FF
+#define PROFILE_A_CHAR_UUID_TEST_A      0xFF01
+#define PROFILE_A_DESCR_UUID_TEST_A     0x3333
+#define PROFILE_A_NUM_HANDLE_TEST_A     4
+/************************* 
+ * A GATT profile can contain one or more services 
+ * Each service may contain one or more Characteristics
+ * Each Characteristic contain Descriptor
+ * 
+ ***********************/
+ /**
+  * GATT profile service instant
+  */
+ typedef struct{
+    esp_gatt_srvc_id_t service_id;
+    esp_bt_uuid_t char_uuid;
+    esp_bt_uuid_t descr_uuid;
+    esp_gatt_char_prop_t property;
+    esp_gatt_perm_t perm;
+    uint16_t service_handle;
+    uint16_t char_handle;
+    uint16_t descr_handle;
+ }gatt_service_inst;
+
+
+
+/**
+ * GATT profile instant
+ */
+struct gatts_profile_inst {
+    gatt_service_inst svcs[PROFILE_A_SVC_NUM]; //Services num included in one pofile
+    esp_gatts_cb_t gatts_cb;// GATT event handler(callback) 
+    uint16_t gatts_if;//GATT interface  linked later to a profile as a mark
+    uint16_t app_id;//Application/profile index number defined in gatt layer
+    uint16_t conn_id; //assigned when connecting to a client,
+};
+
+
+/**
+ * Declaration for gatt_profileA handler
+ */
+static void gatts_profileA_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param) ;
+
+
+/**
+ * An array of profiles allocated in gatt layer
+ * Any pofile and its properties can be allocated in gl_profile_tab
+ */
+static struct gatts_profile_inst gl_profile_tab[PROFILE_NUM] = {
+    
+   [PROFILE_A_APP_ID]={.gatts_cb=gatts_profileA_event_handler,.gatts_if=ESP_GATT_IF_NONE,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.id.uuid.uuid.uuid16=PROFILE_A_SERVICE_UUID_LIGHT,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.id.uuid.len=ESP_UUID_LEN_16,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.id.inst_id=0x00,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.is_primary=true,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].char_uuid.uuid.uuid16=GATT_CHR_LIGHT_UUID,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].char_uuid.len=ESP_UUID_LEN_16,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].property=ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_NOTIFY,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].perm= ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].descr_uuid.uuid.uuid16=GATT_DESCR_UUID_LIGHT,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].descr_uuid.len=ESP_UUID_LEN_16,},
+};
 /**
  * @brief Syncs current sensor and light states into the BLE advertising packet.
  *
