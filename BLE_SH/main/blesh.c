@@ -1,6 +1,6 @@
 /**
  * @file blesh.c
- * @brief Secure ESP32 BLE Remotesensig  Controller using ESP-IDF Bluedroid Stack.
+ * @brief ESP32 BLE Remotesensig Controller using ESP-IDF Bluedroid Stack.
  *
  * @overview
  * Operates as a hybrid BLE Beacon + GATT Server:
@@ -28,24 +28,18 @@
 #include "esp_bt_main.h"
 #include "esp_gatt_common_api.h"
 /* Logging & Hardware Configuration */
-#define TAG "BLUEDROID_SMARTHOME"
+#define TAG "ESP32_Remotesensing"
 #define LIGHT_GPIO GPIO_NUM_2
 
 /* BLE Application & GAP Profile Identifiers */
 #define PROFILE_APP_ID          0
 #define DEVICE_NAME             "ESP32_Remotesensing"
 
-/* Custom 16-bit UUIDs for Lighting Control Service & Characteristic */
-#define GATT_SVC_LIGHT_UUID          0x00EE
-#define GATT_CHR_LIGHT_UUID          0xEE01
-#define GATT_DESCR_UUID_LIGHT        0x2902
-#define GATTS_NUM_HANDLE_TEST_A      4
+
 
 /* Runtime Device States & Attribute Handles */
 static uint8_t  fire_status = 0;                    // 0 = Normal/Safe, 1 = Fire/Gas Alert
 static uint8_t  light_state = 0;                    // 0 = Light OFF,   1 = Light ON
-static uint16_t light_svc_handle;                   // Handle assigned to Lighting Service
-static uint16_t light_chr_handle;                   // Handle assigned to Ligh
 
 
 /**
@@ -57,6 +51,10 @@ static uint16_t light_chr_handle;                   // Handle assigned to Ligh
  */
 static uint8_t mfg_payload[4] = {0xFF, 0xFF, 0x00, 0x00};
 
+
+static uint8_t adv_config_done = 0;
+#define adv_config_flag      (1 << 0)
+#define scan_rsp_config_flag (1 << 1)
 
 /**
  * Legacy BLE Advertising Payload Configuration (31-byte strict maximum):
@@ -119,7 +117,7 @@ static esp_ble_adv_data_t scan_rsp_data = {
 #define PROFILE_A_LIGHT_SVC_NUM         0
 #define PROFILE_A_SERVICE_UUID_LIGHT    0x00FF
 #define PROFILE_A_CHAR_UUID_TEST_A      0xFF01
-#define PROFILE_A_DESCR_UUID_TEST_A     0x3333
+#define PROFILE_A_DESCR_UUID_TEST_A     0x2902
 #define PROFILE_A_NUM_HANDLE_TEST_A     4
 /************************* 
  * A GATT profile can contain one or more services 
@@ -172,13 +170,15 @@ static struct gatts_profile_inst gl_profile_tab[PROFILE_NUM] = {
                       .svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.id.uuid.len=ESP_UUID_LEN_16,
                       .svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.id.inst_id=0x00,
                       .svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.is_primary=true,
-                      .svcs[PROFILE_A_LIGHT_SVC_NUM].char_uuid.uuid.uuid16=GATT_CHR_LIGHT_UUID,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].char_uuid.uuid.uuid16=PROFILE_A_CHAR_UUID_TEST_A,
                       .svcs[PROFILE_A_LIGHT_SVC_NUM].char_uuid.len=ESP_UUID_LEN_16,
                       .svcs[PROFILE_A_LIGHT_SVC_NUM].property=ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_NOTIFY,
                       .svcs[PROFILE_A_LIGHT_SVC_NUM].perm= ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
-                      .svcs[PROFILE_A_LIGHT_SVC_NUM].descr_uuid.uuid.uuid16=GATT_DESCR_UUID_LIGHT,
+                      .svcs[PROFILE_A_LIGHT_SVC_NUM].descr_uuid.uuid.uuid16=PROFILE_A_DESCR_UUID_TEST_A,
                       .svcs[PROFILE_A_LIGHT_SVC_NUM].descr_uuid.len=ESP_UUID_LEN_16,},
 };
+
+
 /**
  * @brief Syncs current sensor and light states into the BLE advertising packet.
  *
@@ -186,6 +186,8 @@ static struct gatts_profile_inst gl_profile_tab[PROFILE_NUM] = {
  * Completion triggers ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT to start/refresh broadcasting.
  */
 static void update_advertising_status(void) {
+    esp_ble_gap_stop_advertising();
+    fire_status =fire_status+100;
     mfg_payload[2] = fire_status;
     mfg_payload[3] = light_state;
     // Re-configuring adv_data triggers ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT, restarting advertising
@@ -196,22 +198,112 @@ static void update_advertising_status(void) {
  * @brief GAP (Generic Access Profile) Event Callback.
  *
  * Manages advertising lifecycle transitions after payload configuration or start commands.
- *
+ * It also manages connecting and disconnecting operations.
  * @param event GAP callback event type
  * @param param Union containing event-specific status and parameters
  */
-static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
-    switch (event) {
-        case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
-            esp_ble_gap_start_advertising(&adv_params);
-            break;
-        case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
-            if (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
-                ESP_LOGI(TAG, "Broadcasting -> Fire: %d | Light: %d (Interval: 500-2000ms)", fire_status, light_state);
+static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
+{
+    ESP_LOGI(TAG, "gap_handler_called");
+    switch(event)
+    {
+         /*once the Bluetooth stack finishes enabling or disabling local privacy (Resolvable Private Address / RPA generation) 
+         after you call esp_ble_gap_config_local_privacy(true)*/
+        case ESP_GAP_BLE_SET_LOCAL_PRIVACY_COMPLETE_EVT:
+            if (param->local_privacy_cmpl.status != ESP_BT_STATUS_SUCCESS) 
+            {
+                ESP_LOGE(TAG, "Local privacy config failed: 0x%x", param->local_privacy_cmpl.status);
+            } 
+            else 
+            {
+                ESP_LOGI(TAG, "Local privacy (RPA) enabled!");
+                // Move your adv_data configuration right here!
+                esp_err_t ret = esp_ble_gap_config_adv_data(&adv_data);
+                if (ret != ESP_OK) 
+                {
+                    ESP_LOGE(TAG, "Config adv data failed: 0x%x", ret);
+                }
             }
-            break;
+            adv_config_done |= adv_config_flag;
+            //config scan response data
+            esp_err_t ret = esp_ble_gap_config_adv_data(&scan_rsp_data);
+            if (ret)
+            {
+            ESP_LOGE(TAG, "config scan response data failed, error code = %x", ret);
+            }
+            adv_config_done |= scan_rsp_config_flag;
+        break;
+
+        /* Once advertising data was set, this event is emitted and then advertising starts  in accordance with advertising parameters */
+        case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+            adv_config_done &= (~adv_config_flag); /* scan response and advertising data are both transmitted, so if one of them is out, omit the other */
+            if (adv_config_done == 0)
+            {
+                esp_ble_gap_start_advertising(&adv_params);
+                ESP_LOGE(TAG, "gap: started advertising");
+            }
+        break;
+        /* Same as  avertising, */
+        case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
+             adv_config_done &= (~scan_rsp_config_flag);
+            if (adv_config_done == 0)
+            {
+                esp_ble_gap_start_advertising(&adv_params);
+                ESP_LOGE(TAG, "gap: started scanning");
+            }
+        break;
+            /*advertising start complete event to indicate advertising start successfully or failed*/
+        case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+            if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) 
+            {
+                ESP_LOGE(TAG, "Advertising start failed, status %d", param->adv_start_cmpl.status);
+                break;
+            }
+            ESP_LOGI(TAG, "Advertising start successfully");
+        break;
+        /*whenever the ESP32's Bluetooth controller finishes stopping active advertising—either 
+          because your code explicitly called esp_ble_gap_stop_advertising() or 
+          because a timeout/directed-advertising cycle ended.*/
+        case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+            if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS)
+            {
+                ESP_LOGE(TAG, "Advertising stop failed, status %d", param->adv_stop_cmpl.status);
+                break;
+            }
+            ESP_LOGI(TAG, "Advertising stop successfully");
+        break;
+        /* whenever the active BLE connection's timing parameters change */
+        case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+         ESP_LOGI(TAG, "Connection params update, status %d, conn_int %d, latency %d, timeout %d",
+                  param->update_conn_params.status,
+                  param->update_conn_params.conn_int,
+                  param->update_conn_params.latency,
+                  param->update_conn_params.timeout);
+        break;
+        // 3. Phone initiates pairing -> Accept the security request
+        case ESP_GAP_BLE_SEC_REQ_EVT:
+            ESP_LOGI(TAG, "requesting_pairing");
+            esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
+        break;
+
+        // 4. Display 6-digit passkey in logs (if iocap == ESP_IO_CAP_OUT)
+        case ESP_GAP_BLE_PASSKEY_NOTIF_EVT:
+            ESP_LOGW(TAG, ">>> PAIRING PASSKEY: %06lu <<<", (unsigned long)param->ble_security.key_notif.passkey);
+        break;
+
+        // 5. Log pairing & bonding result
+        case ESP_GAP_BLE_AUTH_CMPL_EVT:
+            if (param->ble_security.auth_cmpl.success) {
+                ESP_LOGI(TAG, "Pairing & Bonding SUCCESS!");
+            } else {
+                ESP_LOGE(TAG, "Pairing FAILED, reason: 0x%x", param->ble_security.auth_cmpl.fail_reason);
+            }
+        break;
+
         default:
-            break;
+        break;
+        
+        
     }
 }
 
@@ -225,37 +317,57 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
  * @param gatts_if GATT server interface identifier
  * @param param    Event parameters (handles, connection IDs, write payloads)
  */
-static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param) {
+static void gatts_profileA_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param) {
+    ESP_LOGI(TAG, "gatt_handler_called");
     switch (event) {
         case ESP_GATTS_REG_EVT: {
             esp_ble_gap_set_device_name(DEVICE_NAME);
-            update_advertising_status(); // Start initial broadcast
-
+            esp_ble_gap_config_local_privacy(true); // Enable RPA generation
             esp_gatt_srvc_id_t light_srvc_id = {
-                .is_primary = true,
-                .id.inst_id = 0x00,
-                .id.uuid.len = ESP_UUID_LEN_16,
-                .id.uuid.uuid.uuid16 = SVC_LIGHT_UUID,
+                .is_primary =           gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].property,
+                .id.inst_id =           gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.id.inst_id,
+                .id.uuid.len =          gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.id.uuid.len,
+                .id.uuid.uuid.uuid16 =  gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].service_id.id.uuid.uuid.uuid16,
             };
-            esp_ble_gatts_create_service(gatts_if, &light_srvc_id, 3);
+            esp_ble_gatts_create_service(gatts_if, &light_srvc_id, PROFILE_A_NUM_HANDLE_TEST_A);
             break;
         }
 
         case ESP_GATTS_CREATE_EVT: {
-            light_svc_handle = param->create.service_handle;
-            esp_ble_gatts_start_service(light_svc_handle);
 
-            esp_bt_uuid_t light_uuid = { .len = ESP_UUID_LEN_16, .uuid.uuid16 = CHR_LIGHT_UUID };
-            esp_ble_gatts_add_char(light_svc_handle, &light_uuid,
-                                   ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
-                                   ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE,
+            gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].service_handle = param->create.service_handle;
+            esp_ble_gatts_start_service(gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].service_handle);
+
+            esp_bt_uuid_t light_uuid = { .len = gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].char_uuid.len,
+                 .uuid.uuid16 = gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].char_uuid.uuid.uuid16 };
+            esp_ble_gatts_add_char(gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].service_handle, &light_uuid,
+                                   gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].perm,
+                                   gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].property,
                                    NULL, NULL);
             break;
         }
 
         case ESP_GATTS_ADD_CHAR_EVT:
-            light_chr_handle = param->add_char.attr_handle; 
-            break;
+            uint16_t length = 0;
+            const uint8_t *prf_char;
+            gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].char_handle = param->add_char.attr_handle; 
+            esp_err_t get_attr_ret = esp_ble_gatts_get_attr_value(param->add_char.attr_handle,  &length, &prf_char);
+            if (get_attr_ret == ESP_FAIL){
+                ESP_LOGE(TAG, "ILLEGAL HANDLE");
+            }
+            ESP_LOGI(TAG, "the gatts demo char length = %x", length);
+            esp_err_t add_descr_ret = esp_ble_gatts_add_char_descr(gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].service_handle,
+                                                                 &gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].descr_uuid,
+                                                                gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].perm, NULL, NULL);
+        if (add_descr_ret){
+            ESP_LOGE(TAG, "add char descr failed, error code =%x", add_descr_ret);
+        }
+        break;
+         case ESP_GATTS_ADD_CHAR_DESCR_EVT:
+        gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].descr_handle = param->add_char_descr.attr_handle;
+        ESP_LOGI(TAG, "Descriptor add, status %d, attr_handle %d, service_handle %d",
+                 param->add_char_descr.status, param->add_char_descr.attr_handle, param->add_char_descr.service_handle);
+        break;
 
         case ESP_GATTS_READ_EVT: {
             esp_gatt_rsp_t rsp;
@@ -268,11 +380,11 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         }
 
         case ESP_GATTS_WRITE_EVT: {
-            if (param->write.handle == light_chr_handle && param->write.len == 1) {
-                light_state = param->write.value ? (uint8_t)1 : 0;
+            if (param->write.handle == gl_profile_tab[PROFILE_A_APP_ID].svcs[PROFILE_A_LIGHT_SVC_NUM].char_handle && param->write.len == 1) {
+                ESP_LOGI(TAG, "CMRECeived %d", (uint8_t)param->write.value[0]);
+                light_state = param->write.value[0] ? (uint8_t)1 : 0;
                 gpio_set_level(LIGHT_GPIO, light_state);
                 ESP_LOGI(TAG, "Command received: Light %s", light_state ? "ON" : "OFF");
-                
                 // Update the advertised broadcast data with the new light indicator
                 update_advertising_status();
             }
@@ -290,6 +402,37 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         default:
             break;
     }
+}
+
+static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
+{
+    /*modified*/
+     ESP_LOGI(TAG, "GATT event handler is called");
+    /* If event is register event, store the gatts_if for each profile */
+    if (event == ESP_GATTS_REG_EVT) {
+        if (param->reg.status == ESP_GATT_OK) {
+            gl_profile_tab[param->reg.app_id].gatts_if = gatts_if;
+        } else {
+            ESP_LOGI(TAG, "Reg app failed, app_id %04x, status %d",
+                    param->reg.app_id,
+                    param->reg.status);
+            return;
+        }
+    }
+
+    /* If the gatts_if equal to profile A, call profile A cb handler,
+     * so here call each profile's callback */
+    do {
+        int idx;
+        for (idx = 0; idx < PROFILE_NUM; idx++) {
+            if (gatts_if == ESP_GATT_IF_NONE || /* ESP_GATT_IF_NONE, not specify a certain gatt_if, need to call every profile cb function */
+                    gatts_if == gl_profile_tab[idx].gatts_if) {
+                if (gl_profile_tab[idx].gatts_cb) {
+                    gl_profile_tab[idx].gatts_cb(event, gatts_if, param);
+                }
+            }
+        }
+    } while (0);
 }
 
 
@@ -316,7 +459,21 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_bluedroid_init());
     ESP_ERROR_CHECK(esp_bluedroid_enable());
 
-    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(gatts_event_handler));
+    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(gatts_profileA_event_handler));
     ESP_ERROR_CHECK(esp_ble_gap_register_callback(gap_event_handler));
     ESP_ERROR_CHECK(esp_ble_gatts_app_register(PROFILE_APP_ID));
+
+
+    esp_ble_auth_req_t auth_req = ESP_LE_AUTH_REQ_SC_MITM_BOND;
+    esp_ble_io_cap_t iocap      = ESP_IO_CAP_OUT; // Or ESP_IO_CAP_NONE if headless
+    uint8_t key_size            = 16;
+    uint8_t init_key            = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    uint8_t rsp_key             = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+
+    esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(uint8_t));
 }
+
